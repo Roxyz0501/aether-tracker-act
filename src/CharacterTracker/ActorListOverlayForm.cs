@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Linq;
+using System.Globalization;
 using System.Windows.Forms;
 
 namespace CharacterTracker
@@ -15,12 +15,31 @@ namespace CharacterTracker
         private readonly TrackerSettings settings;
         private readonly Font rowFont = new Font("Yu Gothic UI", 9, FontStyle.Regular);
         private readonly Font rowBoldFont = new Font("Yu Gothic UI Semibold", 9, FontStyle.Bold);
-        private List<ActorSnapshot> actors = new List<ActorSnapshot>();
+        private readonly Font numberFont = new Font("Segoe UI Semibold", 8.5f, FontStyle.Bold);
+        private IReadOnlyList<ActorSnapshot> frame = Array.Empty<ActorSnapshot>();
+        private List<Row> actors = new List<Row>(), pending = new List<Row>();
+        private string lastQuery;
+        private CultureInfo lastCulture;
+        private uint lastPlayerId;
+        private bool showPlayers, showNpcs, showOthers;
+        private int backgroundOpacity;
         private ActorSnapshot player;
         private MapCalibration calibration;
         private uint trackedId;
         private int scrollOffset;
-        private readonly OverlayRenderGate renderGate = new OverlayRenderGate();
+
+        private struct Row : IComparable<Row>
+        {
+            public int Index;
+            public double Distance;
+
+            public int CompareTo(Row other)
+            {
+                int byDistance = Distance.CompareTo(other.Distance);
+                // Preserve ACT enumeration order for equal distances, as OrderBy did.
+                return byDistance != 0 ? byDistance : Index.CompareTo(other.Index);
+            }
+        }
 
         public event Action<uint> TrackRequested;
 
@@ -48,18 +67,73 @@ namespace CharacterTracker
 
         public void SetActors(IReadOnlyList<ActorSnapshot> snapshot, uint playerId, uint territoryId, uint currentTrackedId)
         {
-            var nextPlayer = snapshot.FirstOrDefault(a => a.Id == playerId);
             var nextCalibration = settings.FindCalibration(territoryId);
             string query = (settings.SearchText ?? "").Trim();
-            var nextActors = snapshot.Where(a => VisibleKind(a.Type) &&
-                    (query.Length == 0 || a.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 || a.Id.ToString("X8").IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0))
-                .OrderBy(a => nextPlayer == null ? double.MaxValue : TrackingMath.HorizontalDistance(nextPlayer, a))
-                .ToList();
-            string state = currentTrackedId + "|" + territoryId + "|" + query + "|" + (nextCalibration == null ? "-" : nextCalibration.XOffset.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + nextCalibration.YOffset.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + nextCalibration.XFactor.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + nextCalibration.YFactor.ToString("R", System.Globalization.CultureInfo.InvariantCulture)) + "|" + (nextPlayer == null ? "-" : nextPlayer.Id + ":" + nextPlayer.X + ":" + nextPlayer.Y) + "|" + string.Join(";", nextActors.Select(a => a.Id + ":" + a.Name + ":" + a.Type + ":" + a.X.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + a.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
-            if (!renderGate.Update(state)) return;
-            player = nextPlayer; calibration = nextCalibration; trackedId = currentTrackedId; actors = nextActors;
-            scrollOffset = Math.Max(0, Math.Min(scrollOffset, Math.Max(0, actors.Count - VisibleRows)));
-            RequestRedraw();
+            bool redraw = currentTrackedId != trackedId || backgroundOpacity != settings.BackgroundOpacityPercent ||
+                !SameCalibration(nextCalibration);
+            trackedId = currentTrackedId;
+            backgroundOpacity = settings.BackgroundOpacityPercent;
+            calibration = nextCalibration;
+
+            // Snapshots are immutable after publication. Static frames do not need
+            // another culture-aware search or distance sort.
+            if (lastQuery == query && lastPlayerId == playerId && lastCulture == CultureInfo.CurrentCulture &&
+                showPlayers == settings.ShowPlayers && showNpcs == settings.ShowNpcs && showOthers == settings.ShowOthers &&
+                SameFrame(snapshot)) {
+                int maxOffset = Math.Max(0, actors.Count - VisibleRows);
+                if (scrollOffset > maxOffset) { scrollOffset = maxOffset; redraw = true; }
+                if (redraw) RequestRedraw();
+                return;
+            }
+
+            ActorSnapshot nextPlayer = null;
+            for (int i = 0; i < snapshot.Count; i++) {
+                if (snapshot[i].Id == playerId) { nextPlayer = snapshot[i]; break; }
+            }
+            bool searchId = query.Length > 0 && query.Length <= 8;
+            for (int i = 0; searchId && i < query.Length; i++) searchId = Uri.IsHexDigit(query[i]);
+            pending.Clear();
+            for (int i = 0; i < snapshot.Count; i++) {
+                var actor = snapshot[i];
+                if (!VisibleKind(actor.Type)) continue;
+                if (query.Length != 0 && actor.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) < 0 &&
+                    (!searchId || actor.Id.ToString("X8").IndexOf(query, StringComparison.OrdinalIgnoreCase) < 0)) continue;
+                pending.Add(new Row { Index = i, Distance = nextPlayer == null ? 0 : TrackingMath.HorizontalDistance(nextPlayer, actor) });
+            }
+            if (nextPlayer != null) pending.Sort();
+            int visible = VisibleRows;
+            int offset = Math.Max(0, Math.Min(scrollOffset, pending.Count - visible));
+            redraw |= actors.Count != pending.Count || scrollOffset != offset || (player == null) != (nextPlayer == null);
+            for (int i = offset; !redraw && i < Math.Min(pending.Count, offset + visible); i++) {
+                redraw = actors[i].Distance != pending[i].Distance ||
+                    !SameRow(frame[actors[i].Index], snapshot[pending[i].Index]);
+            }
+
+            // Even offscreen changes must be available to scroll and hit testing.
+            var old = actors; actors = pending; pending = old;
+            frame = snapshot; player = nextPlayer; scrollOffset = offset;
+            lastPlayerId = playerId; lastQuery = query; lastCulture = CultureInfo.CurrentCulture;
+            showPlayers = settings.ShowPlayers; showNpcs = settings.ShowNpcs; showOthers = settings.ShowOthers;
+            if (redraw) RequestRedraw();
+        }
+
+        private bool SameCalibration(MapCalibration next)
+        {
+            return ReferenceEquals(calibration, next) || (calibration != null && next != null &&
+                calibration.XFactor == next.XFactor && calibration.XOffset == next.XOffset &&
+                calibration.YFactor == next.YFactor && calibration.YOffset == next.YOffset);
+        }
+
+        private bool SameFrame(IReadOnlyList<ActorSnapshot> next)
+        {
+            if (frame.Count != next.Count) return false;
+            for (int i = 0; i < next.Count; i++) if (!SameRow(frame[i], next[i])) return false;
+            return true;
+        }
+
+        private static bool SameRow(ActorSnapshot a, ActorSnapshot b)
+        {
+            return a.Id == b.Id && a.Type == b.Type && a.X == b.X && a.Y == b.Y && a.Name == b.Name && a.Kind == b.Kind;
         }
 
         private bool VisibleKind(int type)
@@ -99,8 +173,9 @@ namespace CharacterTracker
             }
         }
 
-        private void DrawActorRow(Graphics g, ActorSnapshot actor, int visibleRow)
+        private void DrawActorRow(Graphics g, Row row, int visibleRow)
         {
+            ActorSnapshot actor = frame[row.Index];
             int y = HeaderHeight + RowHeight * visibleRow;
             Color kindColor = KindColor(actor.Type);
             Color rowColor = actor.Id == trackedId ? Color.FromArgb(194, 155, 82) : kindColor;
@@ -122,11 +197,10 @@ namespace CharacterTracker
             if (c.KindWidth > 0) TextRenderer.DrawText(g, actor.Kind, rowFont, new Rectangle(c.KindX, y + 4, c.KindWidth, RowHeight - 8), Color.FromArgb(205, 215, 225), TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
             string x = calibration == null ? actor.X.ToString("0.0") : calibration.MapX(actor.X).ToString("0.0");
             string mapY = calibration == null ? actor.Y.ToString("0.0") : calibration.MapY(actor.Y).ToString("0.0");
-            string distance = player == null ? "—" : TrackingMath.HorizontalDistance(player, actor).ToString("0.0");
-            using (var number = new Font("Segoe UI Semibold", 8.5f, FontStyle.Bold)) {
-                g.DrawString(x, number, Brushes.WhiteSmoke, c.X, y + 11); g.DrawString(mapY, number, Brushes.WhiteSmoke, c.Y, y + 11);
-                g.DrawString(distance, number, Brushes.WhiteSmoke, c.Distance, y + 11);
-            }
+            string distance = player == null ? "—" : row.Distance.ToString("0.0");
+            g.DrawString(x, numberFont, Brushes.WhiteSmoke, c.X, y + 11);
+            g.DrawString(mapY, numberFont, Brushes.WhiteSmoke, c.Y, y + 11);
+            g.DrawString(distance, numberFont, Brushes.WhiteSmoke, c.Distance, y + 11);
         }
 
         private ColumnLayout Columns()
@@ -158,7 +232,7 @@ namespace CharacterTracker
             int row = (e.Y - HeaderHeight) / RowHeight;
             int index = scrollOffset + row;
             if (e.Y >= HeaderHeight && row >= 0 && index >= 0 && index < actors.Count && TrackRequested != null)
-                TrackRequested(actors[index].Id);
+                TrackRequested(frame[actors[index].Index].Id);
         }
 
         private void OnListMouseWheel(object sender, MouseEventArgs e)
@@ -172,7 +246,7 @@ namespace CharacterTracker
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { rowFont.Dispose(); rowBoldFont.Dispose(); }
+            if (disposing) { rowFont.Dispose(); rowBoldFont.Dispose(); numberFont.Dispose(); }
             base.Dispose(disposing);
         }
     }

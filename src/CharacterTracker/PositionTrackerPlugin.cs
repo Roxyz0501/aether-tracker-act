@@ -283,10 +283,15 @@ namespace CharacterTracker
 
         private void UpdateArrow()
         {
-            if (overlay == null || overlay.IsDisposed || control == null) return;
-            var player = actors.FirstOrDefault(a => a.Id == playerId);
-            var target = actors.FirstOrDefault(a => a.Id == trackedId);
-            bool lost = trackedId != 0 && target == null;
+            if (trackedId == 0 || overlay == null || overlay.IsDisposed || control == null) return;
+            ActorSnapshot player = null, target = null;
+            for (int i = 0; i < actors.Count; i++) {
+                var actor = actors[i];
+                if (player == null && actor.Id == playerId) player = actor;
+                if (target == null && actor.Id == trackedId) target = actor;
+                if (player != null && target != null) break;
+            }
+            bool lost = target == null;
             if (lost) target = new ActorSnapshot { Id = trackedId, Name = Localization.T("tracking.placeholder") };
             overlay.SetTracking(player, target, control.PlayerFacingUp, lost);
         }

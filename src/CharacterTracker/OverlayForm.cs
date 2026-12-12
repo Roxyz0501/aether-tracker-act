@@ -10,7 +10,7 @@ namespace CharacterTracker
         private ActorSnapshot player, target;
         private bool facingUp, lost;
         private readonly TrackerSettings settings;
-        private readonly OverlayRenderGate renderGate = new OverlayRenderGate();
+        private int backgroundOpacity;
 
         public OverlayForm(TrackerSettings value) : base(value.OverlayLocked)
         {
@@ -36,14 +36,19 @@ namespace CharacterTracker
 
         public void SetTracking(ActorSnapshot localPlayer, ActorSnapshot tracked, bool playerFacingUp, bool isLost)
         {
-            string state = TrackingState(localPlayer) + "|" + TrackingState(tracked) + "|" + playerFacingUp + "|" + isLost;
-            if (!renderGate.Update(state)) return;
+            if (facingUp == playerFacingUp && lost == isLost && backgroundOpacity == settings.BackgroundOpacityPercent &&
+                SamePosition(player, localPlayer) && SamePosition(target, tracked) &&
+                (!playerFacingUp || player?.Heading == localPlayer?.Heading) && target?.Name == tracked?.Name) return;
+            backgroundOpacity = settings.BackgroundOpacityPercent;
             player = localPlayer; target = tracked; facingUp = playerFacingUp; lost = isLost;
             if (!IsDisposed) RequestRedraw();
         }
 
-        private static string TrackingState(ActorSnapshot actor)
-        { return actor == null ? "-" : actor.Id + ":" + actor.Name + ":" + actor.X.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + actor.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + actor.Heading.ToString("R", System.Globalization.CultureInfo.InvariantCulture); }
+        private static bool SamePosition(ActorSnapshot a, ActorSnapshot b)
+        {
+            return ReferenceEquals(a, b) || (a != null && b != null &&
+                a.Id == b.Id && a.X == b.X && a.Y == b.Y && a.Z == b.Z);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {

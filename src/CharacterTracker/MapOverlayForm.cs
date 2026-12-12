@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Linq;
 using System.Windows.Forms;
 
 namespace CharacterTracker
@@ -17,7 +16,10 @@ namespace CharacterTracker
         private float zoom = 1f;
         private PointF viewCenter;
         private string status = Localization.T("map.waiting");
-        private readonly OverlayRenderGate renderGate = new OverlayRenderGate();
+        private bool showPlayers, showNpcs, showOthers;
+        private int backgroundOpacity;
+        private Bitmap backdrop;
+        private RectangleF cachedSource;
 
         public MapOverlayForm(TrackerSettings value) : base(value.OverlayLocked)
         {
@@ -42,8 +44,8 @@ namespace CharacterTracker
 
         public void SetMap(MapData value, string message)
         {
-            string state = (value == null ? "-" : value.MapId + ":" + value.AssetId + ":" + (value.Image == null ? "-" : value.Image.Width + "x" + value.Image.Height)) + "|" + (message ?? "");
-            if (!renderGate.Update("map|" + state)) { if (value != null && !ReferenceEquals(map, value)) value.Dispose(); return; }
+            if (ReferenceEquals(value, map) && status == (message ?? "")) return;
+            ClearBackdrop();
             if (!ReferenceEquals(map, value) && map != null) map.Dispose();
             map = value; status = message ?? "";
             if (map != null && map.Image != null) {
@@ -56,10 +58,37 @@ namespace CharacterTracker
 
         public void SetActors(IReadOnlyList<ActorSnapshot> value, uint currentPlayerId, uint currentTrackedId)
         {
-            string state = "actors|" + currentPlayerId + "|" + currentTrackedId + "|" + string.Join(";", value.Select(a => a.Id + ":" + a.Name + ":" + a.X.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + a.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + ":" + a.Type));
-            if (!renderGate.Update(state)) return;
-            actors = value; playerId = currentPlayerId; trackedId = currentTrackedId; RequestRedraw();
-            if (selectedId != 0 && !actors.Any(a => a.Id == selectedId)) selectedId = 0;
+            bool changed = map?.Image != null && (currentPlayerId != playerId || currentTrackedId != trackedId ||
+                settings.ShowPlayers != showPlayers || settings.ShowNpcs != showNpcs || settings.ShowOthers != showOthers ||
+                !SameDots(value));
+            if (selectedId != 0) {
+                int i = 0;
+                while (i < value.Count && value[i].Id != selectedId) i++;
+                if (i == value.Count) selectedId = 0;
+            }
+            actors = value; playerId = currentPlayerId; trackedId = currentTrackedId;
+            showPlayers = settings.ShowPlayers; showNpcs = settings.ShowNpcs; showOthers = settings.ShowOthers;
+            if (changed || backgroundOpacity != settings.BackgroundOpacityPercent) {
+                backgroundOpacity = settings.BackgroundOpacityPercent;
+                RequestRedraw();
+            }
+        }
+
+        private bool SameDots(IReadOnlyList<ActorSnapshot> next)
+        {
+            // Preserve drawing order for overlapping dots. Only a selected dot has a label.
+            int j = 0;
+            for (int i = 0; i < next.Count; i++) {
+                var b = next[i];
+                if (!VisibleKind(b.Type)) continue;
+                while (j < actors.Count && !VisibleKind(actors[j].Type)) j++;
+                if (j == actors.Count) return false;
+                var a = actors[j++];
+                if (a.Id != b.Id || a.Type != b.Type || a.X != b.X || a.Y != b.Y ||
+                    (a.Id == selectedId && a.Name != b.Name)) return false;
+            }
+            while (j < actors.Count && !VisibleKind(actors[j].Type)) j++;
+            return j == actors.Count;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -82,25 +111,53 @@ namespace CharacterTracker
             }
             RectangleF source = SourceRectangle;
             e.Graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            e.Graphics.DrawImage(map.Image, area, source, GraphicsUnit.Pixel);
+            DrawBackdrop(e.Graphics, area, source);
             DrawActors(e.Graphics, area, source);
             using (var border = new Pen(Color.FromArgb(100, 255, 255, 255))) e.Graphics.DrawRectangle(border, area);
             OverlayTheme.Finish(e.Graphics, settings.BackgroundOpacityPercent, Width, Height, !IsOverlayLocked);
+        }
+
+        private void ClearBackdrop()
+        {
+            backdrop?.Dispose();
+            backdrop = null;
+        }
+
+        private void DrawBackdrop(Graphics g, Rectangle area, RectangleF source)
+        {
+            // Keep the original destination coordinates for GDI+ sampling at fractional zoom.
+            // At most one viewport (1000 x 1034), independent of actor positions.
+            if (backdrop == null || backdrop.Size != ClientSize || cachedSource != source) {
+                ClearBackdrop();
+                var next = new Bitmap(ClientSize.Width, ClientSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                try {
+                    using (var layer = Graphics.FromImage(next)) {
+                        layer.InterpolationMode = g.InterpolationMode;
+                        layer.PixelOffsetMode = g.PixelOffsetMode;
+                        layer.DrawImage(map.Image, area, source, GraphicsUnit.Pixel);
+                    }
+                } catch { next.Dispose(); throw; }
+                backdrop = next;
+                cachedSource = source;
+            }
+            g.DrawImageUnscaled(backdrop, Point.Empty);
         }
 
         private void DrawActors(Graphics g, Rectangle area, RectangleF source)
         {
             ActorSnapshot selected = null;
             PointF selectedPoint = PointF.Empty;
+            Size imageSize = map.Image.Size;
+            using (var outline = new Pen(Color.Black, 2))
             foreach (var actor in actors) {
                 if (!VisibleKind(actor.Type)) continue;
                 PointF point;
-                if (!TryProject(actor, area, source, out point)) continue;
+                if (!TryProject(actor, area, source, imageSize, out point)) continue;
                 bool isPlayer = actor.Id == playerId, isTracked = actor.Id == trackedId;
                 float radius = isPlayer || isTracked ? 6 : 3;
-                Color color = isPlayer ? Color.Cyan : (isTracked ? Color.Yellow : PointColor(actor.Type));
-                using (var outline = new Pen(Color.Black, 2)) g.DrawEllipse(outline, point.X - radius, point.Y - radius, radius * 2, radius * 2);
-                using (var brush = new SolidBrush(color)) g.FillEllipse(brush, point.X - radius, point.Y - radius, radius * 2, radius * 2);
+                Brush brush = isPlayer ? Brushes.Cyan : (isTracked ? Brushes.Yellow : PointBrush(actor.Type));
+                g.DrawEllipse(outline, point.X - radius, point.Y - radius, radius * 2, radius * 2);
+                g.FillEllipse(brush, point.X - radius, point.Y - radius, radius * 2, radius * 2);
                 if (actor.Id == selectedId) { selected = actor; selectedPoint = point; }
             }
             if (selected != null) DrawSelectedName(g, selected.Name, selectedPoint, area);
@@ -116,9 +173,9 @@ namespace CharacterTracker
             TextRenderer.DrawText(g, name, labelFont, new Point(x, y), Color.White, TextFormatFlags.NoPadding);
         }
 
-        private bool TryProject(ActorSnapshot actor, Rectangle area, RectangleF source, out PointF point)
+        private bool TryProject(ActorSnapshot actor, Rectangle area, RectangleF source, Size imageSize, out PointF point)
         {
-            PointF imagePoint = map.WorldToImage(actor.X, actor.Y);
+            PointF imagePoint = map.WorldToImage(actor.X, actor.Y, imageSize);
             float x = area.Left + (imagePoint.X - source.Left) / source.Width * area.Width;
             float y = area.Top + (imagePoint.Y - source.Top) / source.Height * area.Height;
             point = new PointF(x, y);
@@ -152,10 +209,11 @@ namespace CharacterTracker
             RectangleF source = SourceRectangle;
             uint nearest = 0;
             double best = 13 * 13;
+            Size imageSize = map.Image.Size;
             foreach (var actor in actors) {
                 if (!VisibleKind(actor.Type)) continue;
                 PointF point;
-                if (!TryProject(actor, area, source, out point)) continue;
+                if (!TryProject(actor, area, source, imageSize, out point)) continue;
                 double dx = point.X - e.X, dy = point.Y - e.Y, distance = dx * dx + dy * dy;
                 if (distance < best) { best = distance; nearest = actor.Id; }
             }
@@ -170,12 +228,12 @@ namespace CharacterTracker
             return settings.ShowOthers;
         }
 
-        private static Color PointColor(int type)
+        private static Brush PointBrush(int type)
         {
-            if (type == 1) return Color.DeepSkyBlue;
-            if (type == 2) return Color.OrangeRed;
-            if (type == 3) return Color.LimeGreen;
-            return Color.Goldenrod;
+            if (type == 1) return Brushes.DeepSkyBlue;
+            if (type == 2) return Brushes.OrangeRed;
+            if (type == 3) return Brushes.LimeGreen;
+            return Brushes.Goldenrod;
         }
 
         private int MapSide { get { return Math.Max(200, Math.Min(ClientSize.Width - 14, ClientSize.Height - OverlayTheme.HeaderHeight - 12)); } }
@@ -204,7 +262,7 @@ namespace CharacterTracker
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { labelFont.Dispose(); if (map != null) map.Dispose(); }
+            if (disposing) { ClearBackdrop(); labelFont.Dispose(); if (map != null) map.Dispose(); }
             base.Dispose(disposing);
         }
     }

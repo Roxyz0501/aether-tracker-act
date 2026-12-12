@@ -23,9 +23,14 @@ namespace CharacterTracker
 
         public PointF WorldToImage(float worldX, float worldY)
         {
+            return WorldToImage(worldX, worldY, Image.Size);
+        }
+
+        internal PointF WorldToImage(float worldX, float worldY, Size imageSize)
+        {
             double scale = SizeFactor / 100.0;
-            double px = ((worldX + OffsetX) * scale + 1024.0) / 2048.0 * Image.Width;
-            double py = ((worldY + OffsetY) * scale + 1024.0) / 2048.0 * Image.Height;
+            double px = ((worldX + OffsetX) * scale + 1024.0) / 2048.0 * imageSize.Width;
+            double py = ((worldY + OffsetY) * scale + 1024.0) / 2048.0 * imageSize.Height;
             return new PointF((float)px, (float)py);
         }
 
